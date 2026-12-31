@@ -19,30 +19,40 @@ load(
 )
 load("@mgk_info//:dict.bzl",
     "DEFCONFIG_OVERLAYS",
+    "SUPPORT_PLATFORM",
 )
+load("@mgk_info//:kernel_version.bzl",
+     "kernel_version",
+)
+load("//build/kernel/kleaf:kernel.bzl", "kernel_compile_commands")
 load(":merged_uapi_headers.bzl", "merged_uapi_headers")
-
 kernel_versions_and_projects = {
-   "6.1": "mgk_64_k61 mgk_64_aging_k61 mgk_64_entry_level_k61 mgk_64_fpga_k61 mgk_64_k61_thinmodem mgk_64_k61_wifi mgk_64_kasan_k61 mgk_64_khwasan_k61 mgk_64_pkvm_k61 mgk_64_vulscan_k61",
-   "6.6": "mgk_64_k66",
+   "6.12": "mgk_64_k612",
    "mainline": "mgk_64_kmainline",
 }
+# Extra generated headers below $OUT_DIR for external modules.
+_GENERATED_HEADERS_FOR_MODULE = [
+    "security/selinux/flask.h",
+    "security/selinux/av_permissions.h",
+]
 
-def get_real_modules_list(common_modules, platform_modules):
+def get_real_modules_list(common_modules, platform_modules, is_ddk=True):
     real_modules = []
+    out_of_tree_platforms_modules = []
     for k in common_modules:
-        file_path = paths.dirname(k) + "/*"
-        if native.glob([file_path]):
-            real_modules.append(k)
-
-    mgk_platforms = [paths.dirname(p) for p in native.glob(["*/mgk.enabled"])]
+        real_modules.append(k)
+    if is_ddk != False and SUPPORT_PLATFORM != "":
+        mgk_platforms = SUPPORT_PLATFORM.split(" ")
+    else:
+        mgk_platforms = [paths.dirname(p) for p in native.glob(["*/mgk.enabled"])]
     for k,v in platform_modules.items():
         for plat in v.split(" "):
-            if (plat in mgk_platforms) and (k not in real_modules):
-                file_path = paths.dirname(k) + "/*"
-                if native.glob([file_path]):
+            if (plat in mgk_platforms) and (k not in real_modules) and (k not in out_of_tree_platforms_modules):
+                if k.startswith("//vendor"):
+                    out_of_tree_platforms_modules.append(k)
+                else:
                     real_modules.append(k)
-    return real_modules
+    return real_modules, out_of_tree_platforms_modules
 
 def get_kleaf_modules_list(kleaf_modules):
     kleaf_switch = {}
@@ -55,7 +65,8 @@ def get_kleaf_modules_list(kleaf_modules):
     kleaf_customer = []
     kleaf_msync2_customer = 0
     for m in kleaf_modules:
-        p = m.partition(":")[2]
+        p = m.partition(":")[2]     # it is the ko name in ddk
+        path = m.partition(":")[0]
         is_cus = 0
         if p in kleaf_switch:
             is_cus = -1
@@ -69,7 +80,7 @@ def get_kleaf_modules_list(kleaf_modules):
                 is_cus = 1
             elif p.endswith("_int"):
                 k = p[:-4]
-                if k in kleaf_switch:
+                if k in kleaf_switch or path.endswith("_int"): ## ko name is ends with _cus & _int or path.endswith("_int")
                     is_cus = -1
             elif p.startswith("met_drv_secure"):
                 is_cus = -1
@@ -86,6 +97,7 @@ def get_kleaf_modules_list(kleaf_modules):
             kleaf_internal.append(m)
     return kleaf_internal, kleaf_customer, kleaf_msync2_customer
 
+
 def define_mgk(
         name,
         defconfig,
@@ -97,6 +109,16 @@ def define_mgk(
         common_eng_modules,
         common_userdebug_modules,
         common_user_modules,
+        kleaf_device_modules_srcs,
+        kleaf_device_modules_kconfigs,
+        kleaf_device_modules,
+        kleaf_platform_modules,
+        kleaf_eng_device_modules,
+        kleaf_platform_eng_modules,
+        kleaf_userdebug_device_modules,
+        kleaf_platform_userdebug_modules,
+        kleaf_user_device_modules,
+        kleaf_platform_user_modules,
         device_modules,
         platform_device_modules,
         device_eng_modules,
@@ -106,6 +128,8 @@ def define_mgk(
         device_user_modules,
         platform_device_user_modules,
         symbol_list,
+        additional_symbol_lists,
+        KMI_white_list,
         dtb_files = None,
         dtbo_config = None,
         build_dtbo_image = False):
@@ -131,17 +155,26 @@ def define_mgk(
         ),
     )
 
-    # get kleaf modules for internal and customer
-    kleaf_internal, kleaf_customer, kleaf_msync2_customer = get_kleaf_modules_list(kleaf_modules)
-    kleaf_eng_internal, kleaf_eng_customer, kleaf_eng_msync2_customer = get_kleaf_modules_list(kleaf_eng_modules)
-    kleaf_userdebug_internal, kleaf_userdebug_customer, kleaf_userdebug_msync2_customer = get_kleaf_modules_list(kleaf_userdebug_modules)
-    kleaf_user_internal, kleaf_user_customer, kleaf_user_msync2_customer = get_kleaf_modules_list(kleaf_user_modules)
+
 
     # deal with device modules list
-    real_device_modules = get_real_modules_list(device_modules, platform_device_modules)
-    real_device_eng_modules = get_real_modules_list(device_eng_modules, platform_device_eng_modules)
-    real_device_userdebug_modules = get_real_modules_list(device_userdebug_modules, platform_device_userdebug_modules)
-    real_device_user_modules = get_real_modules_list(device_user_modules, platform_device_user_modules)
+    real_device_modules,_ = get_real_modules_list(device_modules, platform_device_modules,is_ddk=False)
+    real_device_eng_modules,_ = get_real_modules_list(device_eng_modules, platform_device_eng_modules,is_ddk=False)
+    real_device_userdebug_modules,_ = get_real_modules_list(device_userdebug_modules, platform_device_userdebug_modules,is_ddk=False)
+    real_device_user_modules,_ = get_real_modules_list(device_user_modules, platform_device_user_modules)
+
+    # deal with DDK device modules list
+    real_kleaf_device_modules,out_of_tree_platforms_modules = get_real_modules_list(kleaf_device_modules, kleaf_platform_modules)
+    real_kleaf_eng_device_modules,eng_out_of_tree_platforms_modules = get_real_modules_list(kleaf_eng_device_modules, kleaf_platform_eng_modules)
+    real_kleaf_userdebug_device_modules,userdebug_out_of_tree_platforms_modules = get_real_modules_list(kleaf_userdebug_device_modules, kleaf_platform_userdebug_modules)
+    real_kleaf_user_device_modules,user_out_of_tree_platforms_modules = get_real_modules_list(kleaf_user_device_modules, kleaf_platform_user_modules)
+
+    # get kleaf modules for internal and customer
+    kleaf_internal, kleaf_customer, kleaf_msync2_customer = get_kleaf_modules_list(kleaf_modules + out_of_tree_platforms_modules)
+    kleaf_eng_internal, kleaf_eng_customer, kleaf_eng_msync2_customer = get_kleaf_modules_list(kleaf_eng_modules + eng_out_of_tree_platforms_modules)
+    kleaf_userdebug_internal, kleaf_userdebug_customer, kleaf_userdebug_msync2_customer = get_kleaf_modules_list(kleaf_userdebug_modules + userdebug_out_of_tree_platforms_modules)
+    kleaf_user_internal, kleaf_user_customer, kleaf_user_msync2_customer = get_kleaf_modules_list(kleaf_user_modules + user_out_of_tree_platforms_modules)
+
 
     for build in ["eng", "userdebug", "user", "ack"]:
         ack_build = build
@@ -157,15 +190,14 @@ def define_mgk(
             # for device module tree
             mgk_build_config(
                 name = "{}_build_config.{}".format(name, build),
+                arch = "arm64",
                 kernel_dir = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : "{}-{}".format(ack_dir, "6.1"),
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : "{}-{}".format(ack_dir, "6.6"),
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : "{}-{}".format(ack_dir, "6.12"),
                     "//build/bazel_mgk_rules:kernel_version_mainline": "{}-{}".format(ack_dir, "mainline"),
                     "//conditions:default"                           : ack_dir,
                 }),
                 device_modules_dir = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : "kernel_device_modules-{}".format("6.1"),
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : "kernel_device_modules-{}".format("6.6"),
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : "kernel_device_modules-{}".format("6.12"),
                     "//build/bazel_mgk_rules:kernel_version_mainline": "kernel_device_modules-{}".format("mainline"),
                     "//conditions:default"                           : "kernel_device_modules",
                 }),
@@ -180,15 +212,14 @@ def define_mgk(
             # for android common kernel tree
             mgk_build_config(
                 name = "kernel_aarch64_{}_build_config.{}".format(name, build),
+                arch = "arm64",
                 kernel_dir = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : "{}-{}".format(ack_dir, "6.1"),
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : "{}-{}".format(ack_dir, "6.6"),
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : "{}-{}".format(ack_dir, "6.12"),
                     "//build/bazel_mgk_rules:kernel_version_mainline": "{}-{}".format(ack_dir, "mainline"),
                     "//conditions:default"                           : ack_dir,
                 }),
                 device_modules_dir = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : "kernel_device_modules-{}".format("6.1"),
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : "kernel_device_modules-{}".format("6.6"),
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : "kernel_device_modules-{}".format("6.12"),
                     "//build/bazel_mgk_rules:kernel_version_mainline": "kernel_device_modules-{}".format("mainline"),
                     "//conditions:default"                           : "kernel_device_modules",
                 }),
@@ -204,42 +235,51 @@ def define_mgk(
             kernel_build(
                 name = "{}_kernel_aarch64.{}".format(name, build),
                 srcs = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "6.1")],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "6.6")],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "6.12")],
                     "//build/bazel_mgk_rules:kernel_version_mainline": ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "mainline")],
                     "//conditions:default"                           : ["//{}:kernel_aarch64_sources".format(ack_dir)],
                 }) + [
                     ":mgk_configs",
-                ],
+                ] + kleaf_device_modules_kconfigs,
                 build_config = ":kernel_aarch64_{}_build_config.{}".format(name, build),
                 kconfig_ext = None if ack_build == "ack" else ":Kconfig.ext",
                 make_goals = [
-                    "PAHOLE_FLAGS=--btf_gen_floats",
                     "Image",
                     "Image.lz4",
                     "Image.gz",
                     "modules",
-                    "dtbs",
                 ],
+                ddk_module_headers = select({
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//{}-{}:all_headers_aarch64".format(ack_dir, "6.12")],
+                    "//build/bazel_mgk_rules:kernel_version_mainline": ["//{}-{}:all_headers_aarch64".format(ack_dir, "mainline")],
+                    "//conditions:default"                           : ["//{}:all_headers_aarch64".format(ack_dir)],
+                }),
                 strip_modules=True,
                 outs = DEFAULT_GKI_OUTS,
                 module_outs = common_eng_modules if ack_build == "eng" else common_userdebug_modules if ack_build == "userdebug" else common_user_modules if ack_build == "user" else [],
                 module_implicit_outs = common_modules if ack_build == "ack" else [],
                 base_kernel = None,
-                trim_nonlisted_kmi = False,
+                trim_nonlisted_kmi = True if ack_build == "ack" and symbol_list != None and DEFCONFIG_OVERLAYS.strip() == "" else False,
+                kmi_symbol_list = symbol_list,
+                additional_kmi_symbol_lists = additional_symbol_lists,
+                kmi_symbol_list_strict_mode = True if ack_build == "ack" and symbol_list != None else False,
+                generated_headers_for_module = _GENERATED_HEADERS_FOR_MODULE,
+            )
+            kernel_compile_commands(
+                name = "compile_commands_{}_kernel_aarch64.{}".format(name, build),
+                deps = [":{}_kernel_aarch64.{}".format(name, build)],
             )
         if True:
             # for device module tree
             kernel_build(
                 name = "{}.{}".format(name, build),
                 srcs = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "6.1")],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "6.6")],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "6.12")],
                     "//build/bazel_mgk_rules:kernel_version_mainline": ["//{}-{}:kernel_aarch64_sources".format(ack_dir, "mainline")],
                     "//conditions:default"                           : ["//{}:kernel_aarch64_sources".format(ack_dir)],
                 }) + [
                     ":{}_sources".format(name),
-                ],
+                ] + kleaf_device_modules_kconfigs,
                 outs = [
                     ".config",
                 ] + dtb_files,
@@ -250,55 +290,66 @@ def define_mgk(
                 make_goals = [
                     "modules",
                 ] + (["dtbs"] if dtb_files else []),
+                ddk_module_headers = select({
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//{}-{}:all_headers_aarch64".format(ack_dir, "6.12")],
+                    "//build/bazel_mgk_rules:kernel_version_mainline": ["//{}-{}:all_headers_aarch64".format(ack_dir, "mainline")],
+                    "//conditions:default"                           : ["//{}:all_headers_aarch64".format(ack_dir)],
+                }),
                 strip_modules = False,
                 base_kernel = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : "//{}-{}:kernel_aarch64_debug".format(ack_dir, "6.1"),
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : "//{}-{}:kernel_aarch64_debug".format(ack_dir, "6.6"),
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : "//{}-{}:kernel_aarch64_debug".format(ack_dir, "6.12"),
                     "//build/bazel_mgk_rules:kernel_version_mainline": "//{}-{}:kernel_aarch64_debug".format(ack_dir, "mainline"),
                     "//conditions:default"                           : None,
                 }) if build == "ack" else ":{}_kernel_aarch64.{}".format(name, build),
                 module_signing_key = "certs/mtk_signing_key.pem",
-                modules_prepare_force_generate_headers = True,
+                modules_prepare_force_generate_headers = True if kernel_version == "6.12" else False,
                 dtstree = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : "//kernel_device_modules-{}/arch/arm64/boot/dts:mtk_dt".format("6.1"),
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : "//kernel_device_modules-{}/arch/arm64/boot/dts:mtk_dt".format("6.6"),
-                    "//build/bazel_mgk_rules:kernel_version_mainline": "//kernel_device_modules-{}/arch/arm64/boot/dts:mtk_dt".format("mainline"),
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : "//kernel_device_modules-6.12/arch/arm64/boot/dts:mtk_dt",
+                    "//build/bazel_mgk_rules:kernel_version_mainline": "//kernel_device_modules-mainline/arch/arm64/boot/dts:mtk_dt",
                     "//conditions:default"                           : "//kernel_device_modules/arch/arm64/boot/dts:mtk_dt",
                 }) if dtb_files else None,
+                generated_headers_for_module = _GENERATED_HEADERS_FOR_MODULE if kernel_version == "mainline" else [],
                 # ABI
                 kmi_symbol_list = symbol_list,
-                trim_nonlisted_kmi = False,
+                trim_nonlisted_kmi = True if ack_build == "ack" and symbol_list != None and DEFCONFIG_OVERLAYS.strip() == "" else False,
+                additional_kmi_symbol_lists = additional_symbol_lists + KMI_white_list,
                 kmi_symbol_list_strict_mode = False,
                 collect_unstripped_modules = True,
             )
+            kernel_compile_commands(
+                    name = "compile_commands_{}.{}".format(name, build),
+                    deps = [":{}.{}".format(name, build)],
+                )
             if build_dtbo_image:
                 kernel_images(
                     name = "{}_kernel_images.{}".format(name, build),
                     kernel_build = ":{}.{}".format(name, build),
                     build_dtbo = True,
                     dtbo_srcs = select({
-                        "//build/bazel_mgk_rules:kernel_version_6.1"     : ["//kernel_device_modules-{}/arch/arm64/boot/dts:mtk_dtbo".format("6.1")],
-                        "//build/bazel_mgk_rules:kernel_version_6.6"     : ["//kernel_device_modules-{}/arch/arm64/boot/dts:mtk_dtbo".format("6.6")],
-                        "//build/bazel_mgk_rules:kernel_version_mainline": ["//kernel_device_modules-{}/arch/arm64/boot/dts:mtk_dtbo".format("mainline")],
+                        "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//kernel_device_modules-6.12/arch/arm64/boot/dts:mtk_dtbo"],
+                        "//build/bazel_mgk_rules:kernel_version_mainline": ["//kernel_device_modules-mainline/arch/arm64/boot/dts:mtk_dtbo"],
                         "//conditions:default"                           : ["//kernel_device_modules/arch/arm64/boot/dts:mtk_dtbo"],
                     }),
                     dtbo_config = dtbo_config,
-                    kernel_modules_install = ":kernel_modules_install",
+                    kernel_modules_install = ":{}_internal_modules_install.{}".format(name, build),
                 )
         # internal
         kernel_abi(
             name = "{}.{}_internal_abi".format(name, build),
             kernel_modules = [
                 ":{}_modules.{}".format(name, build),
-            ] + select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_internal],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_internal],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_internal],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_internal],
-            }),
+            ] + ["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_device_modules]
+                + (["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_user_device_modules] if build == "user" else [])
+                + (["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_userdebug_device_modules] if build == "userdebug" else [])
+                + (["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_eng_device_modules] if build == "eng" else [])
+                + select({
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in kleaf_internal],
+                    "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_internal],
+                    "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_internal],
+                }),
             kernel_build = ":{}.{}".format(name, build),
             #abi_definition_xml = "android/abi_gki_aarch64.xml",
-            abi_definition_stg = "android/abi_gki_aarch64.stg",
+            abi_definition_stg = "//kernel-{}:gki/aarch64/abi.stg".format(kernel_version),
             kmi_symbol_list_add_only = True,
             kmi_enforced = True,
             module_grouping = False,
@@ -308,68 +359,88 @@ def define_mgk(
             name = "{}.{}_customer_abi".format(name, build),
             kernel_modules = [
                 ":{}_modules.{}".format(name, build),
-            ] + select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_customer],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_customer],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_customer],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_customer],
-            }),
+            ] + ["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_device_modules]
+                + (["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_user_device_modules] if build == "user" else [])
+                + (["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_userdebug_device_modules] if build == "userdebug" else [])
+                + (["{}.{}.{}.{}".format(m, name, kernel_version, build) for m in real_kleaf_eng_device_modules] if build == "eng" else [])
+                + select({
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in kleaf_customer],
+                    "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_customer],
+                    "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_customer],
+                }),
             kernel_build = ":{}.{}".format(name, build),
             #abi_definition_xml = "android/abi_gki_aarch64.xml",
-            abi_definition_stg = "android/abi_gki_aarch64.stg",
+            abi_definition_stg = "//kernel-{}:gki/aarch64/abi.stg".format(kernel_version),
             kmi_symbol_list_add_only = True,
             kmi_enforced = True,
             module_grouping = False,
         )
+
         # internal
         kernel_modules_install(
             name = "{}_internal_modules_install.{}".format(name, build),
             kernel_modules = [
                 ":{}_modules.{}".format(name, build),
             ] + select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_internal],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_internal],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_internal],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_internal],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_internal + real_kleaf_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_internal + real_kleaf_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_internal + real_kleaf_device_modules)],
             }) + (select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_eng_internal],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_eng_internal],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_eng_internal],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_eng_internal],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_eng_internal + real_kleaf_eng_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_eng_internal + real_kleaf_eng_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_eng_internal + real_kleaf_eng_device_modules)],
             }) if build == "eng" else [])
               + (select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_userdebug_internal],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_userdebug_internal],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_userdebug_internal],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_userdebug_internal],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_userdebug_internal + real_kleaf_userdebug_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_userdebug_internal + real_kleaf_userdebug_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_userdebug_internal + real_kleaf_userdebug_device_modules)],
             }) if build == "userdebug" else [])
               + (select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_user_internal],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_user_internal],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_user_internal],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_user_internal],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_user_internal + real_kleaf_user_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_user_internal + real_kleaf_user_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_user_internal + real_kleaf_user_device_modules)],
             }) if build == "user" else []),
             kernel_build = ":{}.{}".format(name, build),
         )
-
+        kernel_compile_commands(
+            name = "compile_commands_{}_internal_modules_install.{}".format(name, build),
+            deps = [":{}.{}".format(name, build),] + select({
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_internal + real_kleaf_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_internal + real_kleaf_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_internal + real_kleaf_device_modules)],
+            }) + (select({
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_eng_internal + real_kleaf_eng_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_eng_internal + real_kleaf_eng_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_eng_internal + real_kleaf_eng_device_modules)],
+            }) if build == "eng" else [])
+              + (select({
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_userdebug_internal + real_kleaf_userdebug_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_userdebug_internal + real_kleaf_userdebug_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_userdebug_internal + real_kleaf_userdebug_device_modules)],
+            }) if build == "userdebug" else [])
+              + (select({
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_user_internal + real_kleaf_user_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_user_internal + real_kleaf_user_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_user_internal + real_kleaf_user_device_modules)],
+            }) if build == "user" else []),
+        )
         merged_uapi_headers(
             name = "{}_merged_uapi_headers.{}".format(name, build),
             uapi_headers = [
-                ":{}_kernel_aarch64.{}_uapi_headers".format(name, build),
+                (":{}_kernel_aarch64.{}_uapi_headers".format(name, build)
+                 if build != "ack"
+                 else ":{}.{}_uapi_headers".format(name, build)),
             ] + select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["//kernel_device_modules-{}:mtk_uapi_tarball".format("6.1")],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["//kernel_device_modules-{}:mtk_uapi_tarball".format("6.6")],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["//kernel_device_modules-{}:mtk_uapi_tarball".format("mainline")],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//kernel_device_modules-6.12:mtk_uapi_tarball"],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["//kernel_device_modules-mainline:mtk_uapi_tarball"],
                 "//conditions:default"                           : ["//kernel_device_modules:mtk_uapi_tarball"],
             }),
         )
-
         if build == "ack":
             copy_to_dist_dir(
                 name = "{}_internal_dist.{}".format(name, build),
                 data = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : ["//{}-{}:kernel_aarch64_debug".format("common", "6.1")],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : ["//{}-{}:kernel_aarch64_debug".format("common", "6.6")],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//{}-{}:kernel_aarch64_debug".format("common", "6.12")],
                     "//build/bazel_mgk_rules:kernel_version_mainline": ["//{}-{}:kernel_aarch64_debug".format("common", "mainline")],
                     "//conditions:default"                           : [],
                 }) + [
@@ -383,13 +454,11 @@ def define_mgk(
             copy_to_dist_dir(
                 name = "{}_internal_dist.{}".format(name, build),
                 data = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : [":{}_kernel_aarch64.{}".format(name, build)],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : [":{}_kernel_aarch64.{}".format(name, build)],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : [":{}_kernel_aarch64.{}".format(name, build)],
                     "//build/bazel_mgk_rules:kernel_version_mainline": [":{}_kernel_aarch64.{}".format(name, build)],
                     "//conditions:default"                           : ["//kernel:kernel_aarch64.{}".format(build)],
                 }) + (select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
                     "//build/bazel_mgk_rules:kernel_version_mainline": [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
                     "//conditions:default"                           : ["//kernel:kernel_aarch64.{}/{}".format(build, m) for m in common_modules],
                 }) if ack_build == "ack" else [])
@@ -406,31 +475,26 @@ def define_mgk(
             kernel_modules = [
                 ":{}_modules.{}".format(name, build),
             ] + select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_customer],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_customer],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_customer],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_customer],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_customer + real_kleaf_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_customer + real_kleaf_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_customer + real_kleaf_device_modules)],
             }) + (select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_eng_customer],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_eng_customer],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_eng_customer],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_eng_customer],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_eng_customer + real_kleaf_eng_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_eng_customer + real_kleaf_eng_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_eng_customer + real_kleaf_eng_device_modules)],
             }) if build == "eng" else [])
               + (select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_userdebug_customer],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_userdebug_customer],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_userdebug_customer],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_userdebug_customer],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_userdebug_customer + real_kleaf_userdebug_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_userdebug_customer + real_kleaf_userdebug_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_userdebug_customer + real_kleaf_userdebug_device_modules)],
             }) if build == "userdebug" else [])
               + (select({
-                "//build/bazel_mgk_rules:kernel_version_6.1"     : ["{}.{}.{}.{}".format(m, name, "6.1", build) for m in kleaf_user_customer],
-                "//build/bazel_mgk_rules:kernel_version_6.6"     : ["{}.{}.{}.{}".format(m, name, "6.6", build) for m in kleaf_user_customer],
-                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in kleaf_user_customer],
-                "//conditions:default"                           : ["{}.{}".format(m, build) for m in kleaf_user_customer],
+                "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.{}".format(m, name, "6.12", build) for m in (kleaf_user_customer + real_kleaf_user_device_modules)],
+                "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.{}".format(m, name, "mainline", build) for m in (kleaf_user_customer + real_kleaf_user_device_modules)],
+                "//conditions:default"                           : ["{}.{}".format(m, build) for m in (kleaf_user_customer + real_kleaf_user_device_modules)],
             }) if build == "user" else [])
               + (select({
-                "@mgk_ko//:msync2_lic_6.1_set": ["//vendor/mediatek/kernel_modules/msync2_frd_cus/build:msync2_frd_cus.{}.{}.{}".format(name, "6.1", build)],
-                "@mgk_ko//:msync2_lic_6.6_set": ["//vendor/mediatek/kernel_modules/msync2_frd_cus/build:msync2_frd_cus.{}.{}.{}".format(name, "6.6", build)],
+                "@mgk_ko//:msync2_lic_6.12_set": ["//vendor/mediatek/kernel_modules/msync2_frd_cus/build:msync2_frd_cus.{}.{}.{}".format(name, "6.12", build)],
                 "@mgk_ko//:msync2_lic_mainline_set": ["//vendor/mediatek/kernel_modules/msync2_frd_cus/build:msync2_frd_cus.{}.{}.{}".format(name, "mainline", build)],
                 "//conditions:default": [],
             }) if kleaf_msync2_customer == 1 else []),
@@ -440,8 +504,7 @@ def define_mgk(
             copy_to_dist_dir(
                 name = "{}_customer_dist.{}".format(name, build),
                 data = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : ["//{}-{}:kernel_aarch64_debug".format("common", "6.1")],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : ["//{}-{}:kernel_aarch64_debug".format("common", "6.6")],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : ["//{}-{}:kernel_aarch64_debug".format("common", "6.12")],
                     "//build/bazel_mgk_rules:kernel_version_mainline": ["//{}-{}:kernel_aarch64_debug".format("common", "mainline")],
                     "//conditions:default"                           : [],
                 }) + [
@@ -455,13 +518,11 @@ def define_mgk(
             copy_to_dist_dir(
                 name = "{}_customer_dist.{}".format(name, build),
                 data = select({
-                    "//build/bazel_mgk_rules:kernel_version_6.1"     : [":{}_kernel_aarch64.{}".format(name, build)],
-                    "//build/bazel_mgk_rules:kernel_version_6.6"     : [":{}_kernel_aarch64.{}".format(name, build)],
+                    "//build/bazel_mgk_rules:kernel_version_6.12"     : [":{}_kernel_aarch64.{}".format(name, build)],
                     "//build/bazel_mgk_rules:kernel_version_mainline": [":{}_kernel_aarch64.{}".format(name, build)],
                     "//conditions:default"                           : ["//kernel:kernel_aarch64.{}".format(build)],
                 }) + (select({
-                     "//build/bazel_mgk_rules:kernel_version_6.1"     : [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
-                     "//build/bazel_mgk_rules:kernel_version_6.6"     : [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
+                     "//build/bazel_mgk_rules:kernel_version_6.12"     : [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
                      "//build/bazel_mgk_rules:kernel_version_mainline": [":{}_kernel_aarch64.{}/{}".format(name, build, m) for m in common_modules],
                      "//conditions:default"                           : ["//kernel:kernel_aarch64.{}/{}".format(build, m) for m in common_modules],
                 }) if ack_build == "ack" else [])
@@ -475,35 +536,83 @@ def define_mgk(
 
     kernel_module(
         name = "{}_modules.eng".format(name),
-        srcs = [":{}_sources".format(name)],
+        srcs = [":{}_sources".format(name)] + kleaf_device_modules_srcs,
         outs = real_device_modules + real_device_eng_modules,
         kernel_build = ":{}.eng".format(name),
+        deps = select({
+            "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.eng".format(m, name, "6.12") for m in (real_kleaf_device_modules + real_kleaf_eng_device_modules)],
+            "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.eng".format(m, name, "mainline") for m in (real_kleaf_device_modules + real_kleaf_eng_device_modules)],
+            "//conditions:default"                           : ["{}.eng".format(m) for m in (real_kleaf_device_modules + real_kleaf_eng_device_modules)],
+        }),
     )
+    kernel_compile_commands(
+        name = "compile_commands_{}_modules.eng".format(name),
+        deps = [":{}_modules.eng".format(name)]+ [":{}.eng".format(name)],
+    )
+
     kernel_module(
         name = "{}_modules.userdebug".format(name),
-        srcs = [":{}_sources".format(name)],
+        srcs = [":{}_sources".format(name)] + kleaf_device_modules_srcs,
         outs = real_device_modules + real_device_userdebug_modules,
         kernel_build = ":{}.userdebug".format(name),
+        deps = select({
+            "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.userdebug".format(m, name, "6.12") for m in (real_kleaf_device_modules + real_kleaf_userdebug_device_modules)],
+            "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.userdebug".format(m, name, "mainline") for m in (real_kleaf_device_modules + real_kleaf_userdebug_device_modules)],
+            "//conditions:default"                           : ["{}.userdebug".format(m) for m in (real_kleaf_device_modules + real_kleaf_userdebug_device_modules)],
+        }),
+    )
+    kernel_compile_commands(
+        name = "compile_commands_{}_modules.userdebug".format(name),
+        deps = [":{}_modules.userdebug".format(name)] + [":{}.userdebug".format(name)] + select({
+            "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.userdebug".format(m, name, "6.12") for m in (real_kleaf_device_modules + real_kleaf_userdebug_device_modules)],
+            "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.userdebug".format(m, name, "mainline") for m in (real_kleaf_device_modules + real_kleaf_userdebug_device_modules)],
+            "//conditions:default"                           : ["{}.userdebug".format(m) for m in (real_kleaf_device_modules + real_kleaf_userdebug_device_modules)],
+        }),
     )
     kernel_module(
         name = "{}_modules.user".format(name),
-        srcs = [":{}_sources".format(name)],
+        srcs = [":{}_sources".format(name)] + kleaf_device_modules_srcs,
         outs = real_device_modules + real_device_user_modules,
         kernel_build = ":{}.user".format(name),
+        deps = select({
+            "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.user".format(m, name, "6.12") for m in (real_kleaf_device_modules + real_kleaf_user_device_modules)],
+            "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.user".format(m, name, "mainline") for m in (real_kleaf_device_modules + real_kleaf_user_device_modules)],
+            "//conditions:default"                           : ["{}.user".format(m) for m in (real_kleaf_device_modules + real_kleaf_user_device_modules)],
+        }),
     )
+
+    kernel_compile_commands(
+        name = "compile_commands_{}_modules.user".format(name),
+        deps = [":{}_modules.user".format(name)]+ [":{}.user".format(name)],
+    )
+
     kernel_module(
         name = "{}_modules.ack".format(name),
-        srcs = [":{}_sources".format(name)],
+        srcs = [":{}_sources".format(name)] + kleaf_device_modules_srcs,
         outs = real_device_modules + real_device_user_modules,
         kernel_build = ":{}.ack".format(name),
+        deps = select({
+            "//build/bazel_mgk_rules:kernel_version_6.12"     : ["{}.{}.{}.ack".format(m, name, "6.12") for m in (kleaf_device_modules + kleaf_user_device_modules)],
+            "//build/bazel_mgk_rules:kernel_version_mainline": ["{}.{}.{}.ack".format(m, name, "mainline") for m in (kleaf_device_modules + kleaf_user_device_modules)],
+            "//conditions:default"                           : ["{}.ack".format(m) for m in (kleaf_device_modules + kleaf_user_device_modules)],
+        }),
     )
 
 
 def _mgk_build_config_impl(ctx):
     content = []
+    content.append("export ARCH={}".format(ctx.attr.arch))
+    content.append("export LLVM=1")
+    content.append("export DEPMOD=depmod")
+    content.append("export DTC=$(command -v dtc)")
     content.append("DEVICE_MODULES_DIR={}".format(ctx.attr.device_modules_dir))
     content.append("KERNEL_DIR={}".format(ctx.attr.kernel_dir))
-    content.append("DEVICE_MODULES_REL_DIR=$(realpath ${DEVICE_MODULES_DIR} --relative-to ${KERNEL_DIR})")
+    if ctx.attr.config_is_local[BuildSettingInfo].value:
+        content.append("DEVICE_MODULES_REL_DIR=../kernel/${DEVICE_MODULES_DIR}")
+        content.append("DEVICE_SYMVERS_FILES_REBUILD_REL_DIR=../${DEVICE_MODULES_DIR}")
+        content.append("COVERITY_BUILD=True")
+    else:
+        content.append("DEVICE_MODULES_REL_DIR=$(realpath ${DEVICE_MODULES_DIR} --relative-to ${KERNEL_DIR})")
     content.append("""
 . ${ROOT_DIR}/${KERNEL_DIR}/build.config.common
 . ${ROOT_DIR}/${KERNEL_DIR}/build.config.aarch64
@@ -535,6 +644,7 @@ DEVCIE_MODULES_INCLUDE="-I\\$(DEVICE_MODULES_PATH)/include"
         if is_kasan_load == 1:
             defconfig = defconfig + kasan_config
         content.append("DEFCONFIG={}".format(ctx.attr.defconfig))
+        print("_mgk_build_config_impl defconfig is %s" %(defconfig))
 
         content.append("PRE_DEFCONFIG_CMDS=\"mkdir -p \\${OUT_DIR}/arch/arm64/configs/ && KCONFIG_CONFIG=\\${OUT_DIR}/arch/arm64/configs/${DEFCONFIG} ${ROOT_DIR}/${KERNEL_DIR}/scripts/kconfig/merge_config.sh -m -r " + " ".join(defconfig) + "\"")
         content.append("POST_DEFCONFIG_CMDS=\"\"")
@@ -561,6 +671,7 @@ mgk_build_config = rule(
     implementation = _mgk_build_config_impl,
     doc = "Defines a kernel build.config target.",
     attrs = {
+        "arch": attr.string(mandatory = True),
         "kernel_dir": attr.string(mandatory = True),
         "device_modules_dir": attr.string(mandatory = True),
         "defconfig": attr.string(mandatory = True),
